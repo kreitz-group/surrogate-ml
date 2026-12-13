@@ -46,12 +46,13 @@ class Config:
     log_every: int = 100
 
 
-def input_ranges(train, reactor):
+def input_ranges(train):
     """Min and max of [1/T, ln p_i] over the training inlets and observed profile points."""
 
     y = torch.cat([(train.n_in / train.n_in.sum(-1, keepdim=True)).unsqueeze(1), train.y_obs], dim=1)
     p = y[..., [SPECIES.index(s) for s in REACTIVE]] * train.P_atm.reshape(-1, 1, 1)
-    ln_p = torch.log(p.clamp_min(1e-30)).reshape(-1, len(REACTIVE))
+    observed = torch.cat([torch.ones_like(train.observed()[:, :1]), train.observed()], dim=1)
+    ln_p = torch.log(p[observed].clamp_min(1e-30))
     inv_T = 1.0 / train.T.reshape(-1)
 
     x_min = torch.cat([inv_T.min().reshape(1), ln_p.min(0).values])
@@ -64,36 +65,40 @@ def input_ranges(train, reactor):
     return x_min, x_max
 
 
-def typical_rate(train, reactor):
-    """ln of the mean |CO2 conversion| per Ni area over the training set, used as output bias."""
+def typical_rate(train):
+    """
+    ln of the mean |CO2 conversion| per Ni area over the training set, used as output bias.
+    (The total molar flow at the outlet is approximated by the inlet one.)
+    """
     i = SPECIES.index('CO2')
-    dn = (train.n_in[:, i] - train.y_obs[:, -1, i] * train.n_in.sum(-1)).abs().mean()
-    rate = dn / (reactor.cat_area_per_length * float(train.z_obs[-1]))
+    dn = (train.n_in[:, i] - train.outlet()[:, i] * train.n_in.sum(-1)).abs()
+    area = train.a_cat * train.z_obs[train.last_index()]
+    rate = (dn / area).mean()
     return float(torch.log(rate.clamp_min(1e-30)))
 
 
-def build_model(cfg, train, reactor, seed):
+def build_model(cfg, train, seed):
     torch.manual_seed(seed)
-    x_min, x_max = input_ranges(train, reactor)
-    out_bias = cfg.out_bias if cfg.out_bias is not None else typical_rate(train, reactor)
+    x_min, x_max = input_ranges(train)
+    out_bias = cfg.out_bias if cfg.out_bias is not None else typical_rate(train)
     net = ExpNet(REACTIVE, cfg.key_species, x_min, x_max, hidden=cfg.hidden, out_bias=out_bias)
-    return PFR(net, reactor.cat_area_per_length)
+    return PFR(net)
 
 
 def evaluate(pfr, data, weights, loss_species, method, n_cv=None, rtol=1e-6, atol=1e-10):
     n = pfr.solve(data, method=method, n_cv=n_cv, rtol=rtol, atol=atol)
-    return weighted_mse(mole_fractions(n), data.y_obs, weights, loss_species)
+    return weighted_mse(mole_fractions(n), data.y_obs, weights, loss_species, data.mask)
 
 
-def train_one(cfg, train, val, reactor, seed, out_dir=None, verbose=True):
+def train_one(cfg, train, val, seed, out_dir=None, verbose=True):
     """Train one randomly initialized model through all stages. Returns (pfr, history DataFrame)."""
 
     dtype = getattr(torch, cfg.dtype)
     train = train.to(cfg.device, dtype)
     val = val.to(cfg.device, dtype)
 
-    pfr = build_model(cfg, train, reactor, seed).to(cfg.device, dtype)
-    weights = species_weights(train.y_obs, cfg.loss_species)
+    pfr = build_model(cfg, train, seed).to(cfg.device, dtype)
+    weights = species_weights(train.y_obs, cfg.loss_species, train.mask)
 
     stages = [('euler', 2 ** k, cfg.epochs_euler) for k in range(int(math.log2(cfg.max_cv)) + 1)]
     if cfg.epochs_dopri > 0:
@@ -163,7 +168,6 @@ def save_model(pfr, cfg, path, **extra):
         'reactive_species': net.reactive_species,
         'key_species': net.key_species,
         'hidden': list(cfg.hidden),
-        'cat_area_per_length': pfr.a_cat,
         'n_parameters': count_parameters(net),
         **extra,
     }, path)
@@ -174,7 +178,7 @@ def load_model(path, device='cpu', dtype=torch.float64):
     sd = ckpt['state_dict']
     net = ExpNet(ckpt['reactive_species'], ckpt['key_species'], sd['x_min'], sd['x_max'], hidden=ckpt['hidden'])
     net.load_state_dict(sd)
-    pfr = PFR(net, ckpt['cat_area_per_length']).to(device, dtype)
+    pfr = PFR(net).to(device, dtype)  # the catalyst area comes with the data
     return pfr, ckpt
 
 

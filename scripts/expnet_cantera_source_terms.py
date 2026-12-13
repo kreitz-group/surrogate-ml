@@ -43,7 +43,7 @@ from expnet import data as D  # noqa: E402
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--dataset', choices=D.DATASETS, default='generated')
+    p.add_argument('--dataset', choices=D.SIO2_DATASETS, default='generated')  # Ni/SiO2 (mechanism 4758) only
     p.add_argument('--data-root', type=Path, default=D.DEFAULT_DATA_ROOT)
     p.add_argument('--mechanism', type=int, default=4758)
     p.add_argument('--stride', type=int, default=10, help='every n-th axial point (simulated datasets)')

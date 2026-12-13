@@ -1,5 +1,6 @@
 """
-Train +/- ExpNet kinetics on Ni/SiO2 profile-reactor data as a neural ODE (Döppel et al. 2026).
+Train +/- ExpNet kinetics on profile-reactor data as a neural ODE (Döppel et al. 2026):
+Ni/SiO2 (Küchen) or Ni/Al2O3 (Hernandez: the 100 series, or all series 100-500 together).
 
 Several randomly initialized models (seeds) are trained and the one with the lowest
 validation loss after the final dopri8 stage is kept as best_model.pt. Seeds run in
@@ -27,6 +28,14 @@ Examples:
 
     # mechanism 4758 simulated at the 24 Küchen conditions (same split as 'experimental')
     python scripts/train_expnet.py --dataset experimental_sim --seeds 10 --workers 10 --tag paper
+
+    # Ni/Al2O3 100 series: mechanism 303 ('_2' runs) and the measured profiles (same split)
+    python scripts/train_expnet.py --dataset series100_sim --seeds 10 --workers 10 --tag paper
+    python scripts/train_expnet.py --dataset series100_experimental --seeds 10 --workers 10 --tag paper
+
+    # Ni/Al2O3, the measured profiles of all series 100-500 (66 experiments) in one model,
+    # split within each series (the 100 series part gets the series100_experimental split)
+    python scripts/train_expnet.py --dataset al2o3_experimental --seeds 10 --workers 10 --tag paper
 """
 
 import argparse
@@ -52,8 +61,11 @@ from expnet.train import Config, train_one, write_json  # noqa: E402
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--dataset', choices=D.DATASETS, default='generated',
-                   help="'generated' (200 simulated conditions), 'experimental' (24 measured profiles) or "
-                        "'experimental_sim' (mechanism 4758 simulated at the 24 experimental conditions)")
+                   help="Ni/SiO2: 'generated' (200 simulated conditions), 'experimental' (24 measured "
+                        "profiles), 'experimental_sim' (mechanism 4758 at the 24 experimental conditions). "
+                        "Ni/Al2O3 100 series: 'series100_sim' (mechanism 303, '_2' runs, 26 conditions), "
+                        "'series100_experimental' (the 26 measured profiles). Ni/Al2O3 all series: "
+                        "'al2o3_experimental' (66 measured profiles of the 100-500 series, split per series)")
     p.add_argument('--data-root', default=str(D.DEFAULT_DATA_ROOT), help='path to the methanation-model repo')
     p.add_argument('--tag', default=None, help='run name (default: timestamp)')
     p.add_argument('--seeds', type=int, default=10, help='number of random initializations')
@@ -80,23 +92,22 @@ def parse_args():
 
 def run_seed(cfg, seed, run_dir, threads):
     torch.set_num_threads(threads)
-    reactor = D.Reactor()
-    data = D.load(cfg.dataset, cfg.data_root, reactor, obs_stride=cfg.obs_stride)
-    train_idx, val_idx, _ = D.split_indices(len(data), cfg.split, cfg.split_seed)
+    data = D.load(cfg.dataset, cfg.data_root, D.Reactor(), obs_stride=cfg.obs_stride)
+    train_idx, val_idx, _ = D.split_conditions(data, cfg.split, cfg.split_seed)
     train, val = data.subset(train_idx), data.subset(val_idx)
 
     seed_dir = run_dir / f'seed_{seed}'
-    pfr, history = train_one(cfg, train, val, reactor, seed, out_dir=seed_dir)
+    pfr, history = train_one(cfg, train, val, seed, out_dir=seed_dir)
 
     # final losses with dopri8, whatever the last training stage was
     dtype = getattr(torch, cfg.dtype)
     train, val = train.to(cfg.device, dtype), val.to(cfg.device, dtype)
-    w = species_weights(train.y_obs, cfg.loss_species)
+    w = species_weights(train.y_obs, cfg.loss_species, train.mask)
     with torch.no_grad():
         losses = {}
         for name, d in [('train', train), ('val', val)]:
             n = pfr.solve(d, method='dopri8', rtol=cfg.rtol, atol=cfg.atol)
-            losses[name] = float(weighted_mse(mole_fractions(n), d.y_obs, w, cfg.loss_species))
+            losses[name] = float(weighted_mse(mole_fractions(n), d.y_obs, w, cfg.loss_species, d.mask))
 
     return {'seed': seed, 'train_loss': losses['train'], 'val_loss': losses['val'],
             'train_time_s': float(history['time_s'].iloc[-1]) if len(history) else 0.0}
@@ -126,12 +137,15 @@ def main():
 
     # data summary and split, written once by the main process
     data = D.load(cfg.dataset, cfg.data_root, D.Reactor(), obs_stride=cfg.obs_stride)
-    train_idx, val_idx, test_idx = D.split_indices(len(data), cfg.split, cfg.split_seed)
+    train_idx, val_idx, test_idx = D.split_conditions(data, cfg.split, cfg.split_seed)
     write_json(asdict(cfg), run_dir / 'config.json')
     write_json({k: [data.names[i] for i in idx] for k, idx in
                 [('train', train_idx), ('val', val_idx), ('test', test_idx)]}, run_dir / 'split.json')
 
-    print(f'{args.dataset}: {len(data)} conditions x {data.z_obs.numel()} axial points '
+    n_obs = data.observed().sum(1)
+    points = (f'{data.z_obs.numel()} axial points' if data.mask is None else
+              f'{int(n_obs.min())}-{int(n_obs.max())} measured points ({data.z_obs.numel()} distinct positions)')
+    print(f'{args.dataset}: {len(data)} conditions x {points} '
           f'(train {len(train_idx)}, val {len(val_idx)}, test {len(test_idx)})')
     print(f'Writing to {run_dir}')
 

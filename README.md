@@ -4,7 +4,7 @@ Repo for the generation of the kinetic data for a surrogate microkinetic model u
 
 Steady-state surface coverages and reaction rates for CO2 methanation are computed with Cantera across a Sobol sampled space of operating conditions, with gas-phase compositions drawn from a Dirichlet distribution.
 
-The repo also contains a +/- ExpNet neural kinetic model (Döppel et al. 2026) trained directly on Ni/SiO2 profile-reactor data from the `methanation-model` repo. See [Neural kinetics from reactor profiles](#neural-kinetics-from-reactor-profiles---expnet).
+The repo also contains a +/- ExpNet neural kinetic model (Döppel et al. 2026) trained directly on profile-reactor data from the `methanation-model` repo: the Ni/SiO2 profile reactor and the Ni/Al2O3 catalytic plate reactor (the 100 series, or all series 100-500 in one model). See [Neural kinetics from reactor profiles](#neural-kinetics-from-reactor-profiles---expnet).
 
 ## Repository overview
 
@@ -30,6 +30,8 @@ surrogate-ml/
 |   |-- train_expnet.py
 |   |-- evaluate_expnet.py
 |   |-- evaluate_expnet_generated.py
+|   |-- evaluate_expnet_experimental_sim.py
+|   |-- run_expnet_all.sh
 |   `-- expnet_cantera_source_terms.py
 |-- environment.yaml
 |-- LICENSE
@@ -102,7 +104,7 @@ Each row of `rates_coverages.csv` contains:
 
 ## Neural kinetics from reactor profiles (+/- ExpNet)
 
-`expnet/` implements the Exponential Scaling Formation Consumption Neural Network (+/- ExpNet) of Döppel, Kircher & Votsmeier, *Chem. Eng. J.* 535 (2026) 175101. The network learns CO2 methanation kinetics directly from the Ni/SiO2 profile-reactor data in the `methanation-model` repo. It is trained as a neural ODE: the network supplies the source terms of a plug-flow reactor model, and the reactor is integrated and compared with the measured or simulated mole-fraction profiles.
+`expnet/` implements the Exponential Scaling Formation Consumption Neural Network (+/- ExpNet) of Döppel, Kircher & Votsmeier, *Chem. Eng. J.* 535 (2026) 175101. The network learns CO2 methanation kinetics directly from the profile-reactor data in the `methanation-model` repo: the Ni/SiO2 profile reactor (Küchen) and the Ni/Al2O3 catalytic plate reactor (Hernandez, the 100 series or all series 100-500). It is trained as a neural ODE: the network supplies the source terms of a plug-flow reactor model, and the reactor is integrated and compared with the measured or simulated mole-fraction profiles.
 
 ### How it fits together
 
@@ -110,19 +112,22 @@ Each row of `rates_coverages.csv` contains:
 methanation-model/                         surrogate-ml/
   results/NiSiO2_generated_..._4758.h5  ─┐
   data/NiSiO2_generated_conditions.csv  ─┼─> expnet/data.py ─> train_expnet.py ─> results/expnet/<dataset>/<tag>/
-  data/Kuchen_Experimental_data/*.csv   ─┘                                             │
-                                                                 evaluate_expnet.py <──┘
+  data/Kuchen_Experimental_data/*.csv   ─┤                                             │
+  results/100_series_simulation_results_2/ ┤                       evaluate_expnet.py <──┘
+  data/NI_ALO Experimental Data/exp_1*  ─┘
 ```
 
 | File | Purpose |
 |---|---|
 | `expnet/model.py` | The +/- ExpNet and the atom conservation (completion) matrix |
 | `expnet/reactor.py` | Differentiable plug-flow reactor (Euler and dopri8 solvers), loss function |
-| `expnet/data.py` | Reactor constants and the loaders for both datasets |
+| `expnet/data.py` | Reactor constants (Ni/SiO2 `Reactor`, Ni/Al2O3 `PlateReactor`) and the loaders for all six datasets |
 | `expnet/train.py` | Staged training loop, saving and loading models |
 | `scripts/train_expnet.py` | Command-line training, several seeds in parallel |
 | `scripts/evaluate_expnet.py` | Metrics and plots for a trained run |
+| `scripts/run_expnet_all.sh` | Trains and evaluates all three datasets in sequence (10 seeds each) |
 | `scripts/evaluate_expnet_generated.py` | Tests any trained model on all 200 generated profiles and plots each one |
+| `scripts/evaluate_expnet_experimental_sim.py` | Tests any trained model (default: the generated one) on the 24 experimental conditions simulated with mechanism 4758, with the measurements overlaid |
 | `scripts/expnet_cantera_source_terms.py` | Mechanism 4758's true source terms, used to check the learned kinetics (uses Cantera) |
 
 The scripts only **read** from `methanation-model`, which defaults to `/home/austin/methanation-model`. On another machine, pass `--data-root /path/to/methanation-model`.
@@ -130,8 +135,8 @@ The scripts only **read** from `methanation-model`, which defaults to `/home/aus
 ### Method
 
 - **Network** (paper Fig. 2): the inputs are T and the partial pressures of CH4, CO2, CO, H2 and H2O. They are transformed inside the network to 1/T and ln(p/1 atm), clipped to the training range and min-max scaled to [-1, 1]. A tanh hidden layer (50 nodes) follows, then two linear nodes per key species. These nodes are ln(formation rate) and ln(consumption rate), and the key species source term is `exp(ln r_fwd) - exp(ln r_bwd)`, so it can change sign.
-- **Atom conservation layer:** `s = C · s_key`. C is the reduced column echelon form of the null space of the C/H/O atom-molecule matrix, with the key species **CO and CH4** first. The other species follow from atom conservation: `s_CO2 = -s_CO - s_CH4`, `s_H2 = -s_CO - 4 s_CH4`, `s_H2O = s_CO + 2 s_CH4`. N2 is inert. The model has 554 trainable parameters.
-- **Reactor model:** an isobaric PFR, `dṅ_i/dz = a_cat · s_i(T(z), p(z))`. The geometry, GHSV, catalyst loading and porosity are copied from `methanation-model/.../Simulation_Methods.py`, so `s` is in mol per m² Ni per s, on the same basis as Cantera's surface `net_production_rates` for that reactor. T(z) is constant for the generated data and the measured profile for the Küchen data.
+- **Atom conservation layer:** `s = C · s_key`. C is the reduced column echelon form of the null space of the C/H/O atom-molecule matrix, with the key species **CO and CH4** first. The other species follow from atom conservation: `s_CO2 = -s_CO - s_CH4`, `s_H2 = -s_CO - 4 s_CH4`, `s_H2O = s_CO + 2 s_CH4`. N2 (Ni/SiO2) or Ar (Ni/Al2O3) is inert. The model has 554 trainable parameters.
+- **Reactor model:** an isobaric PFR, `dṅ_i/dz = a_cat · s_i(T(z), p(z))`, with `a_cat` given per condition by the dataset. For Ni/SiO2 the geometry, GHSV, catalyst loading and porosity are copied from `methanation-model/.../Simulation_Methods.py` (z in m, `a_cat` in m² Ni per m). For Ni/Al2O3 they come from each experiment's file as in the 100 series Cantera model (see [Datasets](#datasets---dataset)): z is the normalized position along the catalyst (0-1) and `a_cat` the total Ni area in m². Either way `s` is in mol per m² Ni per s, on the same basis as Cantera's surface `net_production_rates` for that reactor. T(z) is constant for the generated and the Ni/Al2O3 data and the measured profile for the Küchen data.
 - **Training** (paper Sec. 4.2): full batch, RMSprop with lr 1e-3. Explicit Euler is run with 1, 2, 4, ..., 128 control volumes for 1000 epochs each, and the best-validation parameters are restored after every stage. A final stage of 100 epochs uses dopri8 (torchdiffeq, rtol 1e-6, atol 1e-10, backpropagation through the solver). The loss is the weighted MSE of the mole fractions, with weights equal to 1 / the mean training mole fraction. **Because this is a profile reactor, the loss uses every measured axial point, not only the outlet.** Conditions are split 60/20/20 into train/val/test. 10 Xavier-normal initializations are trained, and the one with the lowest validation loss is kept.
 
 Differences from the paper are deliberate and small: (1) a single RMSprop optimizer is kept for all stages, because resetting it caused a loss spike at each stage change; (2) the output bias starts at ln of a typical rate estimated from the training data instead of -10, because the units differ; (3) the loss uses the profile points as described above.
@@ -143,11 +148,38 @@ Differences from the paper are deliberate and small: (1) a single RMSprop optimi
 | `generated` (default) | `results/NiSiO2_generated_conditions_mechanism_4758.h5` + `data/NiSiO2_generated_conditions.csv` | 200 (isothermal, simulated with mechanism 4758) | 201 |
 | `experimental` | `data/Kuchen_Experimental_data/exp_*_data.csv` | 24 (measured, with T profile) | 23 after the z = 0 inlet |
 | `experimental_sim` | `results/NiSiO2_24_conditions.h5` (`exp_<n>_on_NiSiO2/mechanism_4758`) | 24 (the experimental conditions, simulated with mechanism 4758) | 201 |
+| `series100_sim` | `results/100_series_simulation_results_2/Exp_<n>.0/mechanism_303_output.csv` | 26 Ni/Al2O3 conditions (exp_101-127, no 103), simulated with mechanism 303 | 201 |
+| `series100_experimental` | `data/NI_ALO Experimental Data/exp_1*_data.csv` | 26 (measured, isothermal) | 21-74 after the inlet, at experiment-specific positions |
+| `al2o3_experimental` | `data/NI_ALO Experimental Data/exp_*_data.csv` | 66 Ni/Al2O3 experiments of all series 100-500 (measured, isothermal) | 17-74 after the inlet, at experiment-specific positions |
 
 - For the generated data, Cantera's 201-CSTR chain outputs tank *n* at `Distance = n·L/200`. In plug-flow terms this point is at (n+1)·L/200, and that is where it is placed. The CSV composition is the inlet.
 - For the experimental data, the measured composition at z = 0 is the inlet, as in the Cantera simulations of those experiments. H2O in those files is calculated as CO + 2·CH4, not measured, so its error is not independent of the CH4 and CO errors.
 - `experimental_sim` uses the same inlets, measured temperature profiles and pressures as `experimental` (the simulation imposed them). Only the profiles differ: they are mechanism 4758's noise-free predictions at 201 points instead of the 23 measured points. The condition names are the same (`exp_<n>`), so the same `--split-seed` gives the same train/val/test experiments. Comparing a model trained on `experimental_sim` with one trained on `experimental` separates two effects: how much error comes from having only 24 conditions, and how much from measurement noise plus the mechanism not matching the experiments.
-- `--obs-stride n` keeps every n-th point of either simulated dataset.
+- `--obs-stride n` keeps every n-th point of a simulated dataset.
+
+**Ni/Al2O3 100 series.** The model reproduces the `_2` Cantera runs (`Simulate_5000_mechanisms_100_series_2.py`, `template.profile_simulation_at_first_point`). The mass-distribution runs and the `Cat Dist ratio` column are not used.
+
+- The reactor starts at the first measured point. Its measured composition is the inlet, and the whole `Cat Mass [mg]` × 23.1 m² Ni/g is spread evenly from there to `End Point [m]` (porosity 1). The total molar flow is `Flow Rate [mln/min]` at 273 K and 1e5 Pa, as in the Cantera model. The temperature is `Tcat [K]`, constant.
+- The files give **mass fractions**. They are converted to mole fractions with the molar masses in `data.SERIES100_MW`. H2O (`Y(5) H2O*`) is calculated by the experimenters, not measured.
+- Catalyst mass (72-113 mg), coated length (31-74 mm), flow (50-150 mln/min) and the measurement positions differ between experiments. So z is the normalized position ζ = (x − x₀)/(x_end − x₀), and each condition has its own `a_cat` (total Ni area). The plots and `predictions.csv` convert back to the real X-position in mm.
+- `series100_sim` uses **mechanism 303**, which has the lowest summed error in `results/100_series_simulation_results_2/find_best_matches.csv`. Tank *n* of the CSTR chain is placed at ζ = (n+1)/200, as for Ni/SiO2.
+- `series100_experimental` keeps each experiment's own measured points. The loss, the weights and the metrics use only those points (an observation mask over the union of all positions). The last measured point is at `End Point` in every file.
+- Both datasets name their conditions `exp_<n>`, so the same `--split-seed` gives the same split (seed 0: train 101, 104, 105, 106, 108, 110, 112, 113, 114, 118, 121, 122, 123, 125, 126, 127; val 107, 109, 115, 119, 120; test 102, 111, 116, 117, 124).
+- `evaluate_expnet_generated.py`, `evaluate_expnet_experimental_sim.py` and `expnet_cantera_source_terms.py` are Ni/SiO2 only. `run_expnet_all.sh` skips the cross-test on the generated profiles for the Ni/Al2O3 datasets.
+
+**Ni/Al2O3, all series 100-500 in one model (`al2o3_experimental`).** The files of the 200-500 series have the same columns as the 100 series, and the Cantera templates of all five series are identical, so every experiment is loaded exactly as in `series100_experimental` (same reactor basis, mass-fraction conversion, normalized ζ and observation mask). 66 experiments, 2750 measured points over 891 distinct ζ positions:
+
+| series | experiments | feed | T (°C) | p (bar) |
+|---|---|---|---|---|
+| 100 | 26 (101-127, no 103) | H2/CO2, little CH4/CO | 320-420 | 1.2-5.4 |
+| 200 | 5 (201-205) | H2/CO2 + about 20% CH4 | 360-380 | 1.2 |
+| 300 | 7 (301-307) | H2/CO2 + 0.5-18% CH4, 5-31% Ar | 340-360 | 1.2 |
+| 400 | 17 (401-417) | **H2/CO**, CO2 < 0.5% | 340-420 | 1.2-4.0 |
+| 500 | 11 (501-513, no 502, 510) | mixed H2/CO/CO2 | 340-420 | 1.2-2.7 |
+
+- **The split is made within each series** (`data.split_conditions`): every series is split 60/20/20 on its own with `split_indices` and the same `--split-seed`. A random split over all 66 left the 400 series with only 8 of 17 runs in train and the 200 series without a val run. The 100-series part is therefore identical to the `series100_experimental` split, so the 100-series test errors of the two models can be compared directly. Seed 0 gives train 40, val 12, test 14: test = 102, 111, 116, 117, 124, 202, 301, 302, 402, 409, 415, 416, 503, 511; val = 107, 109, 115, 119, 120, 201, 306, 407, 410, 414, 512, 513.
+- `evaluate_expnet.py` also writes `eval/metrics_by_series.csv` (errors per series and split) for this dataset.
+- **Atom balances** (Ar basis, inlet to outlet): H rises 4-28% in every series, as in the 100 series. C stays within about ±4%. O balances exactly in the 100, 200, 300 and 500 series (H2O* comes from the O balance) but rises 2-17% in the 400 series. There H2O* = H2O_in + ΔCH4 (as if only CO + 3 H2 → CH4 + H2O happened), ignoring the water used by the water-gas shift that forms the CO2. The O balance would give ΔH2O = ΔCH4 − ΔCO2, 10-25% less. The atom-conserving model cannot match both 400-series H2O* and CO2, so expect its H2O to fall below the measured H2O* there. The CO2 "conversion" is negative in the 400 series (CO2 is formed from a feed with almost none), so judge the 400-series CO2 relative errors with that in mind.
 
 ### Setup
 
@@ -170,6 +202,9 @@ Run this first on any new machine to check the install and the data paths. The a
 ```bash
 python scripts/train_expnet.py --quick                          # generated data
 python scripts/train_expnet.py --quick --dataset experimental
+python scripts/train_expnet.py --quick --dataset series100_sim
+python scripts/train_expnet.py --quick --dataset series100_experimental
+python scripts/train_expnet.py --quick --dataset al2o3_experimental
 ```
 
 Each run writes to `results/expnet/<dataset>/quick/`.
@@ -188,7 +223,22 @@ On the server (the paper's protocol: 10 models with different random starts, bes
 python scripts/train_expnet.py --dataset generated    --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
 python scripts/train_expnet.py --dataset experimental --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
 python scripts/train_expnet.py --dataset experimental_sim --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
+python scripts/train_expnet.py --dataset series100_sim --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
+python scripts/train_expnet.py --dataset series100_experimental --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
+python scripts/train_expnet.py --dataset al2o3_experimental --seeds 10 --workers 10 --threads 1 --tag paper --data-root /path/to/methanation-model
 ```
+
+To run all three datasets in one go, use `scripts/run_expnet_all.sh`. It trains each dataset in turn with 10 seeds, then runs both evaluation scripts on every model. It needs no Cantera.
+
+```bash
+nohup scripts/run_expnet_all.sh > results/expnet/run_all.log 2>&1 &          # laptop: WORKERS=4, about 1-1.5 h
+WORKERS=10 DATA_ROOT=/path/to/methanation-model nohup scripts/run_expnet_all.sh > results/expnet/run_all.log 2>&1 &   # server
+tail -f results/expnet/run_all.log                                            # progress; per-dataset logs in results/expnet/logs/
+```
+
+For the Ni/Al2O3 datasets: `DATASETS="series100_sim series100_experimental al2o3_experimental" nohup scripts/run_expnet_all.sh > results/expnet/run_all_series100.log 2>&1 &`.
+
+Settings are environment variables: `DATASETS`, `SEEDS`, `WORKERS`, `THREADS`, `TAG` (default `paper`), `DATA_ROOT`, `CONDA_ENV`, `SKIP_EVAL=1`. The script refuses to overwrite an existing run with the same `TAG` unless you set `FORCE=1`.
 
 - `--workers` is how many models train at the same time. Each one uses `--threads` CPU threads, so keep `workers × threads` at or below the number of cores.
 - **Use CPU, not the GPU.** The network is tiny (554 parameters, about 120 conditions per batch), so per-step overhead dominates, and float64 is slow on consumer GPUs. `--device cuda` exists but will likely be slower. One seed with the paper settings took 7 min (generated) and 5.5 min (experimental) on the laptop with 2 threads.
@@ -228,10 +278,11 @@ This integrates the best model with dopri8 for every condition and writes to `<r
 | File | What to look at |
 |---|---|
 | `metrics.csv` | Error per split (train/val/test) and per species. **Judge the model on the test rows**, which it never saw. |
+| `metrics_by_series.csv` | Only for `al2o3_experimental`: the same errors per series (100-500) and split |
 | `parity_outlet.png` | Predicted vs. observed outlet mole fraction. Dashed lines mark ±20%. |
-| `profiles/<condition>.png` | One plot per condition (e.g. `profiles/exp_14.png`): ExpNet model (lines) vs. experiment or Cantera data (circles), with the split in the title. All conditions by default; `--profiles test` (or `train`/`val`) limits it. The folder is cleared on each run. |
+| `profiles/<condition>.png` | One plot per condition (e.g. `profiles/exp_14.png`): ExpNet model (lines) vs. experiment or Cantera data (circles), with the split in the title. The x axis is the position in the reactor in mm. All conditions by default; `--profiles test` (or `train`/`val`) limits it. The folder is cleared on each run. |
 | `history.png` | Loss curve through all the stages |
-| `predictions.csv` | Observed and predicted values at every axial point |
+| `predictions.csv` | Observed and predicted values at every observed axial point (the inert column is `y_N2_*` or `y_Ar_*`) |
 
 #### Test any model on the 200 generated profiles
 
@@ -262,6 +313,28 @@ Relative outlet errors blow up when a mole fraction is close to zero, so a large
 - **At low temperature** (about 235 °C): CH4 and H2O are tiny.
 
 Look at the profile plot before trusting a large percentage.
+
+#### Test any model on the 24 simulated experimental conditions
+
+`scripts/evaluate_expnet_experimental_sim.py` runs a trained model on the 24 experimental conditions as simulated with mechanism 4758 (`results/NiSiO2_24_conditions.h5`, the `experimental_sim` data). Each experiment is integrated from its measured inlet at its pressure and measured T(z), exactly as Cantera was. The main use is the model trained on the generated data: does what it learned from the Latin-hypercube conditions carry over to the real operating points, including the axial temperature gradients it never saw?
+
+```bash
+python scripts/evaluate_expnet_experimental_sim.py                                     # default: results/expnet/generated/laptop_1seed
+python scripts/evaluate_expnet_experimental_sim.py results/expnet/generated/paper      # a run folder (uses best_model.pt)
+python scripts/evaluate_expnet_experimental_sim.py results/expnet/generated/paper/seed_3/model.pt
+```
+
+A model trained on `experimental` or `experimental_sim` gets its train/val/test labels from `split.json` (same `exp_<n>` names). Any other model is labelled `unseen`. It takes about 10 s. Use `--no-measured` to leave the measured points out of the plots and `--no-profiles` to skip them. It writes to `<run>/eval_experimental_sim/`:
+
+| File | What to look at |
+|---|---|
+| `profiles/exp_<n>.png` | One plot per experiment: model as lines, Cantera (mech. 4758) as circles, the measurement as crosses. The title gives the series, split, T range, p, H2/CO2, the CO2 conversion of Cantera / model / experiment, and the outlet relative error vs. Cantera per species. |
+| `condition_errors.csv` | One row per experiment: series, split, T, p, inlet, CO2 conversions, outlet relative error vs. Cantera and vs. the measurement (for both the model and Cantera itself), and mean absolute profile error vs. Cantera. |
+| `metrics.csv` | Mean / median errors per group: all, each experimental series, and each split (if any). |
+| `error_vs_T.png` | Outlet relative error vs. Cantera over inlet temperature, one line per series. |
+| `parity_outlet.png`, `predictions.csv` | As above, coloured by series. |
+
+The errors against the measurement mix the model's error with mechanism 4758's mismatch to the experiments. Compare them with Cantera's own error against the measurement (`meas_rel_err_cantera_*`) before blaming the model.
 
 ### 4. Check the learned rates against Cantera (optional, uses Cantera)
 
@@ -310,12 +383,13 @@ new = D.ProfileData(names=['my_case'], n_in=y_in / y_in.sum() * reactor.total_mo
                     P_atm=torch.tensor([3.0 / 1.01325], dtype=torch.float64),
                     z_T=torch.tensor([0.0, 45e-3], dtype=torch.float64),
                     T=torch.tensor([[573.15, 573.15]], dtype=torch.float64),    # T at each z_T point (K)
-                    z_obs=z, y_obs=torch.zeros(1, len(z), 6, dtype=torch.float64))
+                    z_obs=z, y_obs=torch.zeros(1, len(z), 6, dtype=torch.float64),
+                    a_cat=torch.tensor([reactor.cat_area_per_length], dtype=torch.float64))  # m^2 Ni per m
 with torch.no_grad():
     y = mole_fractions(pfr.solve(new, method='dopri8'))   # (1, 90, 6) mole fractions along z
 ```
 
-For a non-uniform temperature, put more points in `z_T` and `T`. **Stay inside the training range** (roughly 235-360 °C, 2-5 bar, and the feed compositions of the conditions file). Outside it the inputs are clipped to the training limits, so the results are unreliable.
+For a non-uniform temperature, put more points in `z_T` and `T`. For a Ni/Al2O3 model, use z from 0 to 1 and `a_cat` = the total Ni area in m² (`D.PlateReactor().ni_area(cat_mass_mg)`), with the inlet flow from `D.PlateReactor().total_molar_flow(flow_mln_min)`. **Stay inside the training range** (roughly 235-360 °C, 2-5 bar, and the feed compositions of the conditions file). Outside it the inputs are clipped to the training limits, so the results are unreliable.
 
 ### Settings worth changing
 
@@ -339,6 +413,10 @@ Mean relative error of the outlet mole fraction on the test conditions:
 |---|---|---|---|---|---|---|
 | generated | 40 | 4.0% | 1.1% | 8.4% | 0.9% | 3.7% |
 | experimental | 5 | 9.3% | 9.6% | 21% | 10% | 9.0% |
+| series100_experimental (Ni/Al2O3) | 5 | 5.3% | 35% | 3227%* | 13% | 3.9% |
+| al2o3_experimental (Ni/Al2O3, series 100-500) | 14 | 15% (median 10%) | 17% (median 8.2%) | 1468%* (median 78%) | 14% | 10% |
+
+\* The CO mean is dominated by exp_116, whose measured outlet CO is about 3e-5. Per-series errors of the all-series model are in `results/expnet/al2o3_experimental/laptop_1seed/eval/metrics_by_series.csv`. On the five 100-series test runs it shares with `series100_experimental`, it is a little better for CO2 (29% vs. 35%) and worse for CH4 (10% vs. 5.3%) and H2O (8.8% vs. 3.9%).
 
 These are from `results/expnet/<dataset>/laptop_1seed/`. In the generated run the dopri8 stage was still noisy, so more epochs or a lower learning rate may help. The experimental model underpredicts the highest-conversion experiments (exp_14, exp_15) and has only 14 training experiments.
 
