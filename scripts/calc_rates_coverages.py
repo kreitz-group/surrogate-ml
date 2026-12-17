@@ -2,12 +2,17 @@ import cantera as ct
 import numpy as np
 import pandas as pd
 
+import argparse
 import csv
-import sys
 
 from concurrent.futures import ProcessPoolExecutor
-from tqdm import tqdm
 from pathlib import Path
+
+try:
+    from tqdm import tqdm
+except ImportError:  # progress bar is optional
+    def tqdm(iterable, **kwargs):
+        return iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,27 +31,39 @@ def init_worker(yaml_file: Path):
     initial_coverages = surf1.coverages.copy()
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description='Steady-state coverages and rates at sampled gas states.')
+    p.add_argument('--mechanism', type=int, default=1230, help='mechanism number, data/mechanism_files/File_<n>')
+    p.add_argument('--points', type=Path,
+                   default=REPO_ROOT / 'results' / 'sobol_methanation' / 'sobol_points.csv')
+    p.add_argument('--out', type=Path, default=None,
+                   help='output csv (default results/ML_data/rates_coverages_<mechanism>.csv)')
+    p.add_argument('--workers', type=int, default=None, help='worker processes (default: all cores)')
+    p.add_argument('--digits', type=int, default=8,
+                   help='significant digits written for each value (default 8; keeps the gzipped file small)')
+    return p.parse_args()
+
+
 def main():
 
-    # Use mechanism 303
+    args = parse_args()
 
-    yaml_dir = REPO_ROOT / 'data' / 'mechanism_files' / 'File_303' / 'chem_covdep_formatted.yaml'
+    yaml_dir = REPO_ROOT / 'data' / 'mechanism_files' / f'File_{args.mechanism}' / 'chem_covdep_formatted.yaml'
 
     # load in the sobol generated paramters
 
-    sobol_dir = REPO_ROOT / 'results' / 'sobol_dirichlet' / 'sobol_points.csv'
-    sobol_df = pd.read_csv(sobol_dir)
+    sobol_df = pd.read_csv(args.points)
 
     condition_numbers = list(sobol_df.index)
     conditions = [serie for _, serie in sobol_df.iterrows()]
 
-    out_dir = REPO_ROOT / 'results' / 'ML_data'
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = args.out or REPO_ROOT / 'results' / 'ML_data' / f'rates_coverages_{args.mechanism}.csv'
+    out_file.parent.mkdir(parents=True, exist_ok=True)
 
     # write each run to the csv as it finishes
 
-    with ProcessPoolExecutor(initializer=init_worker, initargs=(yaml_dir,)) as executor, \
-         (out_dir / 'rates_coverages.csv').open('w', newline='') as csv_file:
+    with ProcessPoolExecutor(max_workers=args.workers, initializer=init_worker, initargs=(yaml_dir,)) as executor, \
+         out_file.open('w', newline='') as csv_file:
 
         writer = csv.writer(csv_file)
 
@@ -69,9 +86,9 @@ def main():
                 writer.writerow(['Condition'] + headers)
                 header_written = True
 
-            writer.writerow([condition_number] + data)
+            writer.writerow([condition_number] + [f'{v:.{args.digits - 1}e}' for v in data])
 
-    print(n_failed)
+    print(f'{len(condition_numbers) - n_failed} conditions written to {out_file}, {n_failed} failed')
 
 
 def compute_rate_coverage(conditions: pd.Series):
