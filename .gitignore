@@ -228,3 +228,5 @@ results/expnet
 results/sobol_dirichlet
 results/sobol_sequence
 results/sobol_stratified
+
+.DS_Store

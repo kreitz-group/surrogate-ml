@@ -2,7 +2,7 @@
 
 Repo for the generation of the kinetic data for a surrogate microkinetic model using ML.
 
-Steady-state surface coverages and reaction rates for CO2 methanation are computed with Cantera across a Sobol sampled space of operating conditions, with gas-phase compositions drawn from a Dirichlet distribution.
+Steady-state surface coverages and reaction rates for CO2 methanation are computed with Cantera (mechanism `File_1230`) across a Sobol sampled space of gas states along a methanation reactor: CO2/H2/Ar feeds, CO2 conversion and CH4 selectivity, plus small off-balance amounts of CO, CH4 and H2O.
 
 The repo also contains a +/- ExpNet neural kinetic model (Döppel et al. 2026) trained directly on profile-reactor data from the `methanation-model` repo: the Ni/SiO2 profile reactor and the Ni/Al2O3 catalytic plate reactor (the 100 series, or all series 100-500 in one model). See [Neural kinetics from reactor profiles](#neural-kinetics-from-reactor-profiles---expnet).
 
@@ -12,21 +12,29 @@ The repo also contains a +/- ExpNet neural kinetic model (Döppel et al. 2026) t
 surrogate-ml/
 |-- data/
 |   `-- mechanism_files/
-|       `-- File_303/
-|           |-- chem_covdep.yaml            original coverage-dependent mechanism
-|           `-- chem_covdep_formatted.yaml  same mechanism, formatted for Cantera 4.0 (used by the scripts)
+|       |-- File_1230/                       mechanism used for the current data set
+|       |   |-- chem.yaml                   mechanism without coverage dependence
+|       |   |-- chem_covdep.yaml            coverage-dependent mechanism (Cantera 2.6 syntax)
+|       |   `-- chem_covdep_formatted.yaml  same, formatted for Cantera 4.0 (used by the scripts)
+|       `-- File_303/                        mechanism of the earlier data set
+|           |-- chem_covdep.yaml
+|           `-- chem_covdep_formatted.yaml
 |-- results/
-|   |-- sobol_dirichlet/
-|   |   |-- sobol_points.csv                sampled operating conditions
-|   |   |-- sobol_parameter_space_0.3.png   temperature vs. each mole fraction, plus H2 vs. CO2
-|   |   `-- sobol_purity.png                histogram of the largest mole fraction in each mixture
+|   |-- sobol_methanation/
+|   |   |-- sobol_points.csv                sampled gas states (2^16 points)
+|   |   |-- sobol_parameter_space.png       overview of the sampled parameters
+|   |   |-- plots/                          composition scatter plots and rate heat maps
+|   |   `-- test1024/                       the 1024-point test set and its plots
 |   |-- ML_data/
-|   |   `-- rates_coverages.csv             simulation output / ML training data
+|   |   |-- rates_coverages_1230.csv.gz     simulation output / ML training data (File_1230)
+|   |   `-- rates_coverages.csv.gz          earlier data set (File_303, CO2/H2/Ar feeds only)
 |   `-- expnet/                             trained +/- ExpNet runs (see below)
 |-- expnet/                                 +/- ExpNet package (model, reactor, data, training)
 |-- scripts/
-|   |-- generate_sobol_dirichlet.py
+|   |-- generate_sobol_methanation.py
 |   |-- calc_rates_coverages.py
+|   |-- plot_sampling_rates.py
+|   |-- generate_sobol_dirichlet.py         earlier, broad Dirichlet sampling of the compositions
 |   |-- train_expnet.py
 |   |-- evaluate_expnet.py
 |   |-- evaluate_expnet_generated.py
@@ -64,22 +72,35 @@ This project uses a developer version of Cantera: Cantera 4.0. After creating an
 
 ## Workflow
 
-### 1. Generate the operating conditions
+### 1. Generate the gas states
 
 ```bash
-python scripts/generate_sobol_dirichlet.py
+python scripts/generate_sobol_methanation.py                  # 2^10 = 1024 points, for a quick test
+python scripts/generate_sobol_methanation.py --log2-points 16 # 2^16 = 65,536 points, the full data set
 ```
 
-This generates 2^16 = 65,536 points of an 8-dimensional Sobol sequence (skipping the first 500 points). The first dimension is scaled to the temperature bounds, and the remaining seven dimensions are mapped to the gas-phase mole fractions:
+The points are taken from an 8-dimensional, Owen-scrambled Sobol sequence (`scipy.stats.qmc.Sobol`, seed 42). The sequence is low-discrepancy in its 8 coordinates, not in the mole fractions, which follow from them as below. The first 2^10 points of the full set are the 1024-point test set. Each point is built in three steps:
 
-| Parameter | Range |
-|---|---|
-| Temperature | 220 – 300 °C |
-| Mole fractions of H2, CO2, CH4, CO, H2O, C2H6, Ar | 0 – 1, summing to 1 |
+1. **Feed.** Temperature, feed CO2 mole fraction and feed H2/CO2 ratio, with Ar as the balance. At high H2/CO2 the upper CO2 bound shrinks to 1/(1 + H2/CO2) so that the feed sums to 1; most feeds with 20-30% CO2 therefore have a low H2/CO2.
+2. **Reactor state.** A CO2 conversion X and a CO selectivity 1 - S are turned into a composition with the stoichiometry of RWGS (CO2 + H2 -> CO + H2O, fraction 1 - S of the converted CO2) and Sabatier (CO2 + 4 H2 -> CH4 + 2 H2O, fraction S). X is capped at 99% of the value at which H2 runs out. The CO selectivity is sampled log-uniformly over a low range, so most states lie on the methanation side with little CO, as on Ni.
+3. **Off-balance noise.** CO, CH4 and H2O are added independently and the mixture is renormalized, so the data also covers states not reachable from a pure CO2/H2 feed. The added CO is sampled log-uniformly, which resolves the low-CO states in which the surface switches from nearly free of CO* to CO*-covered.
 
-The mole fractions are sampled from a symmetric Dirichlet distribution with concentration parameter alpha = 0.3. Each of the seven uniform Sobol coordinates is passed through the inverse CDF of a Gamma(alpha) distribution, and the resulting gamma variables are normalized by their sum, which gives a Dirichlet(alpha, ..., alpha) sample on the composition simplex. With alpha < 1 the samples are pushed toward the edges and corners of the simplex, so the data set covers both dilute mixtures and mixtures dominated by one or a few species rather than clustering around an equal-parts composition.
+| Parameter | Range | Sampling | Option |
+|---|---|---|---|
+| Temperature | 200 – 500 °C | uniform | `--temperature` |
+| Feed CO2 mole fraction | 0.10 – 0.30 (upper bound 1/(1 + H2/CO2)) | uniform | `--x-co2-feed` |
+| Feed H2/CO2 | 0.5 – 8 | uniform | `--h2-co2-ratio` |
+| CO2 conversion | 0 – 0.99 X_max | uniform | |
+| CO selectivity | 0.001 – 0.3 | log-uniform | `--co-selectivity` |
+| Added CO | 1e-6 – 1e-2 | log-uniform | `--co-noise` |
+| Added CH4, added H2O | 0 – 0.05 each | uniform | `--noise-max` |
+| C2H6 | 0 | — | |
 
-The points are written to `results/sobol_dirichlet/sobol_points.csv` (columns `Temperature`, `H2`, `CO2`, `CH4`, `CO`, `H2O`, `C2H6`, `Ar`), along with a plot of the sampled parameter space and a histogram of the largest mole fraction in each mixture.
+The pressure (3 bar) is set in the simulations, step 2 below. C2H6 is kept as a column of zeros, as it is rarely observed in methanation; the two ethane C-C cleavage reactions are also commented out of `File_1230/chem_covdep.yaml` because of their energetics.
+
+The points are written to `results/sobol_methanation/sobol_points.csv` with columns `Temperature`, `H2`, `CO2`, `CH4`, `CO`, `H2O`, `C2H6`, `Ar` (mole fractions), and the sampled `feed_x_CO2`, `feed_H2_CO2_ratio`, `feed_x_Ar`, `CO2_conversion` and `CH4_selectivity`. An overview plot is saved alongside.
+
+The earlier sampler, `scripts/generate_sobol_dirichlet.py`, draws all seven mole fractions from a symmetric Dirichlet(0.3) distribution over the whole composition simplex at 220-300 °C, and writes to `results/sobol_dirichlet/`. It covers a much broader space than is relevant for methanation.
 
 ### 2. Run the microkinetic simulations
 
@@ -87,20 +108,40 @@ The points are written to `results/sobol_dirichlet/sobol_points.csv` (columns `T
 python scripts/calc_rates_coverages.py
 ```
 
-For each sampled point, the surface phase of mechanism `File_303` (`chem_covdep_formatted.yaml`) is set to the given temperature and gas composition at 3 bar and advanced to steady-state coverages. Conditions are run in parallel with a process pool; each worker loads the mechanism once and resets the surface to its initial coverages before every condition, which keeps memory use bounded. Each row is written to `results/ML_data/rates_coverages.csv` as it finishes.
+For each sampled point, the surface phase of the mechanism (`--mechanism`, default `1230`, i.e. `data/mechanism_files/File_1230/chem_covdep_formatted.yaml`) is set to the given temperature and gas composition at 3 bar and advanced to steady-state coverages. The gas composition is held fixed, so the rates are those of a differential reactor at that gas state with the surface at pseudo-steady state; the gas is not equilibrated. Conditions are run in parallel with a process pool (`--workers`, default all cores); each worker loads the mechanism once and resets the surface to its initial coverages before every condition, which keeps memory use bounded. Each row is written as it finishes to `results/ML_data/rates_coverages_<mechanism>.csv` (`--out` to change it), with `--digits` significant digits per value (default 8). The full 2^16 set takes about 2 minutes on 12 cores. Compress it before committing:
 
-Conditions where the steady-state solver fails are skipped, and the number of failed conditions is printed at the end of the run.
+```bash
+gzip -9 results/ML_data/rates_coverages_1230.csv
+```
+
+pandas reads the `.csv.gz` directly. Use `--points` to run another points file, e.g. `results/sobol_dirichlet/sobol_points.csv`.
+
+Conditions where the steady-state solver fails are skipped, and the number of failed conditions is printed at the end of the run (none for the current data set).
+
+### 3. Plot the sampled space and the rates
+
+```bash
+python scripts/plot_sampling_rates.py --rates results/ML_data/rates_coverages_1230.csv.gz --bins 20
+```
+
+This writes to `results/sobol_methanation/plots/`:
+
+- `sampled_compositions.png` — each mole fraction against temperature, H2 against CO2 with lines of constant H2/CO2, and CH4 against CO
+- `rate_heatmaps.png` — median CO and CH4 net formation rates, binned over temperature against local H2/CO2 and against CO mole fraction, on a signed log color scale (red formed, blue consumed)
+- `ch4_vs_co_h2.png` — CH4 against CO and H2: mole fractions and the CH4 net formation rate, colored by temperature
 
 ### Output columns
 
-Each row of `rates_coverages.csv` contains:
+Each row of `rates_coverages_<mechanism>.csv` contains:
 
 - `Condition` — row index of the point in `sobol_points.csv` (skipped conditions leave gaps)
 - `T (C)`, `P (bar)` — temperature and pressure
 - `x_H2`, `x_CO2`, `x_CH4`, `x_CO`, `x_H2O`, `x_C2H6`, `x_Ar` — gas-phase mole fractions
 - one column per surface species (e.g. `HX(8)`, `CO2X(9)`) — steady-state coverages
-- `R<n>: <equation>` — net rate of progress of each reaction (kmol/m^2/s)
+- `R<n>: <equation>` — net rate of progress of each reaction (kmol/m^2/s); `n` counts the reactions in the order Cantera loads them, so with reactions commented out of the mechanism it no longer matches the `# Reaction N` comments in the YAML
 - `prod_<species>` — net production rate of each gas and surface species (kmol/m^2/s)
+
+The earlier `results/ML_data/rates_coverages.csv.gz` (File_303) was computed with CO2/H2/Ar feeds only, so it holds the reactor-inlet state at zero conversion: without CO in the gas the surface carries almost no CO*, and CH4 forms about 7 orders of magnitude slower than CO. Its columns are `T (C)`, `P (bar)`, `H2_CO2_ratio`, `x_Ar` instead of the seven mole fractions.
 
 ## Neural kinetics from reactor profiles (+/- ExpNet)
 
